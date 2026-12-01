@@ -61,15 +61,15 @@ The server starts at `http://localhost:8080`. Images are generated hourly and sa
 
 To connect your Lutron Smart Bridge:
 
-1. Run the pairing command from the Pi:
+1. Run the pairing command from the Pi (auto-discovers the bridge via mDNS, or pass an explicit IP/hostname):
    ```bash
-   python lutron.py pair <BRIDGE_IP>
+   python lutron.py pair
    ```
 2. When prompted, press the small black button on the back of the Smart Bridge.
 3. This downloads and saves `caseta.key`, `caseta.crt`, and `caseta-bridge.crt` into `certs/` (gitignored).
-4. Add the configuration to your `config.py`:
+4. Add the configuration to your `config.py` (`LUTRON_BRIDGE_IP` can be left blank to auto-discover via `_lutron._tcp.local.` mDNS, or set to `lutron-<serial>.local` / a static IP):
    ```python
-   LUTRON_BRIDGE_IP = "192.168.2.xxx"
+   LUTRON_BRIDGE_IP = ""  # optional: auto-discovers via mDNS when empty or unreachable
    LUTRON_KEY_PATH = "certs/caseta.key"
    LUTRON_CERT_PATH = "certs/caseta.crt"
    LUTRON_CA_PATH = "certs/caseta-bridge.crt"

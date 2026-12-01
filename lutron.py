@@ -1,16 +1,18 @@
 """Lutron Caséta module — connects to a Smart Bridge via LEAP/TLS.
 
 Maintains a persistent background asyncio connection to the bridge,
-subscribes to real-time zone and scene state updates, and exposes
+automatically discovers the bridge via mDNS (_lutron._tcp.local.) when
+LUTRON_BRIDGE_IP is omitted or unreachable, throttles noisy reconnect
+logs, subscribes to real-time zone and scene state updates, and exposes
 thread-safe helper functions for Flask endpoints and announcement triggers.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging as py_logging
 import os
-from pylutron_caseta.smartbridge import Smartbridge
-from pylutron_caseta.pairing import async_pair
+import socket
 import threading
 import time
 import typing
@@ -18,6 +20,9 @@ import typing
 from absl import app
 from absl import flags
 from absl import logging
+from pylutron_caseta.pairing import async_pair
+from pylutron_caseta.smartbridge import Smartbridge
+import zeroconf
 
 try:
     import config  # pyright: ignore[reportMissingImports]
@@ -42,8 +47,21 @@ LUTRON_CA_PATH: str = getattr(config, "LUTRON_CA_PATH", "certs/caseta-bridge.crt
 LUTRON_DINNER_BELL_ZONES: list[str] = getattr(config, "LUTRON_DINNER_BELL_ZONES", [])
 LUTRON_SHABBAT_REMINDER_ZONES: list[str] = getattr(config, "LUTRON_SHABBAT_REMINDER_ZONES", [])
 
+LUTRON_MDNS_SERVICE_TYPE = "_lutron._tcp.local."
+LUTRON_LEAP_PORT = 8081
+MDNS_DISCOVERY_TIMEOUT_SECONDS = 5.0
+TCP_PROBE_TIMEOUT_SECONDS = 2.0
+BRIDGE_CONNECT_TIMEOUT_SECONDS = 15.0
+BRIDGE_RETRY_DELAY_SECONDS = 30.0
+HEALTH_CHECK_INTERVAL_SECONDS = 5.0
+DISCONNECT_REDISCOVERY_SECONDS = 30.0
+
 # CLI flags for pairing tool
-_PAIR_IP = flags.DEFINE_string("pair_ip", None, "IP address of Lutron Smart Bridge to pair with")
+_PAIR_IP = flags.DEFINE_string(
+    "pair_ip",
+    None,
+    "IP address or hostname of Lutron Smart Bridge to pair with (omit to auto-discover via mDNS)",
+)
 _CERTS_DIR = flags.DEFINE_string("certs_dir", "certs", "Output directory for TLS certificates")
 
 # ---------------------------------------------------------------------------
@@ -51,9 +69,12 @@ _CERTS_DIR = flags.DEFINE_string("certs_dir", "certs", "Output directory for TLS
 # ---------------------------------------------------------------------------
 
 _bridge: typing.Any | None = None
+_active_host: str | None = None
 _loop: asyncio.AbstractEventLoop | None = None
+_lifecycle_task: asyncio.Task[None] | None = None
 _worker_thread: threading.Thread | None = None
 _is_connected: bool = False
+_stopping: bool = False
 _connection_lock = threading.Lock()
 
 # Cached state for fast synchronous reads
@@ -68,7 +89,59 @@ ERROR_LOG_INTERVAL_SECONDS = 300  # 5 minutes
 
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Log Spam Throttling
+# ---------------------------------------------------------------------------
+
+class _ThrottledWarningFilter(py_logging.Filter):
+    """Throttle repetitive WARNING records (e.g. pylutron_caseta 2s reconnect loop)."""
+
+    def __init__(self, interval_seconds: float = ERROR_LOG_INTERVAL_SECONDS) -> None:
+        super().__init__()
+        self._interval_seconds = interval_seconds
+        self._last_logged: float = 0.0
+        self._suppressed_count: int = 0
+        self._lock = threading.Lock()
+
+    def reset(self) -> None:
+        """Reset throttling state (used in tests or on fresh start)."""
+        with self._lock:
+            self._last_logged = 0.0
+            self._suppressed_count = 0
+
+    def filter(self, record: py_logging.LogRecord) -> bool:
+        if record.levelno != py_logging.WARNING:
+            return True
+
+        now = time.monotonic()
+        with self._lock:
+            if self._last_logged == 0.0 or (now - self._last_logged) >= self._interval_seconds:
+                if self._suppressed_count > 0:
+                    record.msg = (
+                        f"{record.getMessage()} "
+                        f"(suppressed {self._suppressed_count} similar warnings)"
+                    )
+                    record.args = ()
+                    self._suppressed_count = 0
+                self._last_logged = now
+                return True
+
+            self._suppressed_count += 1
+            return False
+
+
+_pylutron_warning_filter = _ThrottledWarningFilter()
+
+
+def _install_pylutron_log_filter() -> None:
+    """Attach the warning throttle filter to pylutron_caseta loggers idempotently."""
+    for logger_name in ("pylutron_caseta", "pylutron_caseta.smartbridge"):
+        target_logger = py_logging.getLogger(logger_name)
+        if _pylutron_warning_filter not in target_logger.filters:
+            target_logger.addFilter(_pylutron_warning_filter)
+
+
+# ---------------------------------------------------------------------------
+# Helpers & mDNS Discovery
 # ---------------------------------------------------------------------------
 
 def _log_throttled(message: str, *args: typing.Any) -> None:
@@ -119,9 +192,10 @@ def _format_scene(scene_id: str, raw_scene: dict[str, typing.Any]) -> dict[str, 
 
 
 def is_configured() -> bool:
-    """Return True if Lutron bridge IP and certificate paths are configured on disk."""
-    if not LUTRON_BRIDGE_IP:
-        return False
+    """Return True if paired Lutron TLS certificate files exist on disk.
+
+    LUTRON_BRIDGE_IP is optional because the bridge can be discovered via mDNS.
+    """
     return (
         os.path.isfile(LUTRON_KEY_PATH)
         and os.path.isfile(LUTRON_CERT_PATH)
@@ -132,6 +206,107 @@ def is_configured() -> bool:
 def is_connected() -> bool:
     """Return True if the bridge client is currently connected and authenticated."""
     return _is_connected and _bridge is not None
+
+
+def _is_bridge_reachable(
+    host: str,
+    port: int = LUTRON_LEAP_PORT,
+    timeout: float = TCP_PROBE_TIMEOUT_SECONDS,
+) -> bool:
+    """Return True if TCP port 8081 on host accepts a connection."""
+    if not host:
+        return False
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+class _LutronMDNSListener(zeroconf.ServiceListener):
+    """Zeroconf listener that captures the first discovered Lutron Smart Bridge."""
+
+    def __init__(self, found_event: threading.Event) -> None:
+        self._found_event = found_event
+        self.host: str | None = None
+        self.server: str | None = None
+        self.service_name: str | None = None
+
+    def _record_service(self, zc: zeroconf.Zeroconf, type_: str, name: str) -> None:
+        if self._found_event.is_set():
+            return
+        info = zc.get_service_info(type_, name)
+        if info is None:
+            return
+        ipv4_addrs = info.parsed_addresses(zeroconf.IPVersion.V4Only)
+        addrs = ipv4_addrs or info.parsed_addresses()
+        server = str(info.server or "").rstrip(".")
+        chosen_host = addrs[0] if addrs else server
+        if chosen_host:
+            self.host = chosen_host
+            self.server = server or chosen_host
+            self.service_name = name
+            self._found_event.set()
+
+    def add_service(self, zc: zeroconf.Zeroconf, type_: str, name: str) -> None:
+        self._record_service(zc, type_, name)
+
+    def update_service(self, zc: zeroconf.Zeroconf, type_: str, name: str) -> None:
+        self._record_service(zc, type_, name)
+
+    def remove_service(self, zc: zeroconf.Zeroconf, type_: str, name: str) -> None:
+        del zc, type_, name
+
+
+def discover_bridge_host(timeout: float = MDNS_DISCOVERY_TIMEOUT_SECONDS) -> str | None:
+    """Scan mDNS (_lutron._tcp.local.) for a Lutron Smart Bridge.
+
+    Returns the bridge's IPv4 address (preferred) or .local hostname, or None.
+    """
+    found_event = threading.Event()
+    listener = _LutronMDNSListener(found_event)
+
+    try:
+        zc = zeroconf.Zeroconf()
+    except Exception as exc:
+        _log_throttled("Failed to initialize Zeroconf for Lutron discovery: %s", exc)
+        return None
+
+    browser = zeroconf.ServiceBrowser(zc, LUTRON_MDNS_SERVICE_TYPE, listener=listener)
+    try:
+        found_event.wait(timeout=timeout)
+    finally:
+        try:
+            browser.cancel()
+        except Exception:
+            pass
+        zc.close()
+
+    if listener.host:
+        logging.info(
+            "Discovered Lutron Smart Bridge via mDNS: %s (hostname=%s)",
+            listener.host,
+            listener.server,
+        )
+    return listener.host
+
+
+def _resolve_bridge_host() -> str | None:
+    """Resolve a reachable Lutron bridge host via config or mDNS fallback."""
+    configured_host = LUTRON_BRIDGE_IP.strip()
+    if configured_host:
+        if _is_bridge_reachable(configured_host):
+            return configured_host
+        logging.info(
+            "Configured Lutron host '%s' is unreachable on port %d; trying mDNS discovery...",
+            configured_host,
+            LUTRON_LEAP_PORT,
+        )
+
+    discovered_host = discover_bridge_host()
+    if discovered_host and _is_bridge_reachable(discovered_host):
+        return discovered_host
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -181,7 +356,7 @@ def _on_bridge_connected() -> None:
     """Callback fired by Smartbridge upon successful connection."""
     global _is_connected
     _is_connected = True
-    logging.info("Connected to Lutron Smart Bridge at %s", LUTRON_BRIDGE_IP)
+    logging.info("Connected to Lutron Smart Bridge at %s", _active_host or LUTRON_BRIDGE_IP)
     _refresh_cache_from_bridge()
 
 
@@ -189,56 +364,123 @@ def _on_bridge_disconnected() -> None:
     """Callback fired by Smartbridge if disconnected."""
     global _is_connected
     _is_connected = False
-    logging.warning("Disconnected from Lutron Smart Bridge at %s", LUTRON_BRIDGE_IP)
+    _log_throttled("Disconnected from Lutron Smart Bridge at %s", _active_host or LUTRON_BRIDGE_IP)
+
+
+async def _connect_bridge_instance(host: str) -> typing.Any:
+    """Instantiate Smartbridge TLS client and complete handshake within timeout."""
+    bridge_cls = typing.cast(typing.Any, Smartbridge)
+    bridge_instance = bridge_cls.create_tls(
+        hostname=host,
+        keyfile=LUTRON_KEY_PATH,
+        certfile=LUTRON_CERT_PATH,
+        ca_certs=LUTRON_CA_PATH,
+        on_connect_callback=_on_bridge_connected,
+        on_disconnect_callback=_on_bridge_disconnected,
+    )
+    try:
+        await asyncio.wait_for(
+            bridge_instance.connect(),
+            timeout=BRIDGE_CONNECT_TIMEOUT_SECONDS,
+        )
+        return bridge_instance
+    except BaseException:
+        try:
+            await bridge_instance.close()
+        except Exception:
+            pass
+        raise
 
 
 async def _bridge_lifecycle_task() -> None:
-    """Asynchronous task managing the Smartbridge connection."""
-    global _bridge, _is_connected
+    """Asynchronous task managing Smartbridge discovery, connection, and recovery."""
+    global _bridge, _active_host, _is_connected
 
     if not is_configured():
         _log_throttled(
-            "Lutron Caséta is not configured. Missing LUTRON_BRIDGE_IP or cert files (%s, %s, %s)",
+            "Lutron Caséta is not configured. Missing cert files (%s, %s, %s)",
             LUTRON_KEY_PATH,
             LUTRON_CERT_PATH,
             LUTRON_CA_PATH,
         )
         return
 
-    logging.info("Initializing connection to Lutron Smart Bridge at %s...", LUTRON_BRIDGE_IP)
+    _install_pylutron_log_filter()
+    loop = asyncio.get_running_loop()
 
-    try:
-        bridge_cls = typing.cast(typing.Any, Smartbridge)
-        bridge_instance = bridge_cls.create_tls(
-            hostname=LUTRON_BRIDGE_IP,
-            keyfile=LUTRON_KEY_PATH,
-            certfile=LUTRON_CERT_PATH,
-            ca_certs=LUTRON_CA_PATH,
-            on_connect_callback=_on_bridge_connected,
-            on_disconnect_callback=_on_bridge_disconnected,
-        )
-        _bridge = bridge_instance
+    while not _stopping:
+        host = await loop.run_in_executor(None, _resolve_bridge_host)
+        if _stopping:
+            break
 
-        await bridge_instance.connect()
-        _is_connected = True
-        logging.info("Lutron Smart Bridge connected and logged in")
+        if not host:
+            _is_connected = False
+            _log_throttled(
+                "No reachable Lutron Smart Bridge found (configured=%r); retrying in %ds",
+                LUTRON_BRIDGE_IP or "auto-discover",
+                int(BRIDGE_RETRY_DELAY_SECONDS),
+            )
+            await asyncio.sleep(BRIDGE_RETRY_DELAY_SECONDS)
+            continue
 
-        # Subscribe to all devices for push updates
-        raw_devices = bridge_instance.get_devices()
-        for dev_id in raw_devices:
-            bridge_instance.add_subscriber(dev_id, _on_device_updated)
+        logging.info("Initializing connection to Lutron Smart Bridge at %s...", host)
 
-        _refresh_cache_from_bridge()
+        try:
+            bridge_instance = await _connect_bridge_instance(host)
+            _bridge = bridge_instance
+            _active_host = host
+            _is_connected = True
+            logging.info("Lutron Smart Bridge connected and logged in at %s", host)
 
-    except Exception:
-        _is_connected = False
-        _log_throttled("Failed to connect to Lutron Smart Bridge at %s", LUTRON_BRIDGE_IP)
+            # Subscribe to all devices for push updates
+            raw_devices = bridge_instance.get_devices()
+            for dev_id in raw_devices:
+                bridge_instance.add_subscriber(dev_id, _on_device_updated)
+
+            _refresh_cache_from_bridge()
+
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _is_connected = False
+            _bridge = None
+            _active_host = None
+            _log_throttled("Failed to connect to Lutron Smart Bridge at %s: %s", host, exc)
+            await asyncio.sleep(BRIDGE_RETRY_DELAY_SECONDS)
+            continue
+
+        # Monitor connection; if disconnected longer than grace period (e.g. DHCP IP changed),
+        # close the stale client and re-run mDNS discovery.
+        disconnected_since: float | None = None
+        while not _stopping:
+            await asyncio.sleep(HEALTH_CHECK_INTERVAL_SECONDS)
+            if _is_connected:
+                disconnected_since = None
+                continue
+
+            now = time.monotonic()
+            if disconnected_since is None:
+                disconnected_since = now
+            elif (now - disconnected_since) >= DISCONNECT_REDISCOVERY_SECONDS:
+                logging.warning(
+                    "Lutron Smart Bridge at %s disconnected for %.0fs; re-discovering bridge...",
+                    host,
+                    now - disconnected_since,
+                )
+                try:
+                    await bridge_instance.close()
+                except Exception:
+                    pass
+                _bridge = None
+                _active_host = None
+                break
 
 
 def _run_event_loop(loop: asyncio.AbstractEventLoop) -> None:
     """Entry point for the background worker thread."""
+    global _lifecycle_task
     asyncio.set_event_loop(loop)
-    loop.create_task(_bridge_lifecycle_task())
+    _lifecycle_task = loop.create_task(_bridge_lifecycle_task())
     try:
         loop.run_forever()
     finally:
@@ -247,12 +489,15 @@ def _run_event_loop(loop: asyncio.AbstractEventLoop) -> None:
 
 def start_lutron() -> None:
     """Start the background Lutron worker thread if not already running."""
-    global _loop, _worker_thread
+    global _loop, _worker_thread, _stopping
+
+    _install_pylutron_log_filter()
 
     with _connection_lock:
         if _worker_thread is not None and _worker_thread.is_alive():
             return
 
+        _stopping = False
         _loop = asyncio.new_event_loop()
         _worker_thread = threading.Thread(
             target=_run_event_loop,
@@ -266,10 +511,13 @@ def start_lutron() -> None:
 
 def stop_lutron() -> None:
     """Stop the background Lutron worker thread."""
-    global _loop, _worker_thread, _is_connected, _bridge
+    global _loop, _lifecycle_task, _worker_thread, _is_connected, _bridge, _active_host, _stopping
 
     with _connection_lock:
+        _stopping = True
         if _loop is not None and _loop.is_running():
+            if _lifecycle_task is not None:
+                _loop.call_soon_threadsafe(_lifecycle_task.cancel)
             if _bridge:
                 try:
                     asyncio.run_coroutine_threadsafe(_bridge.close(), _loop).result(timeout=2.0)
@@ -279,6 +527,8 @@ def stop_lutron() -> None:
 
         _is_connected = False
         _bridge = None
+        _active_host = None
+        _lifecycle_task = None
         _worker_thread = None
         _loop = None
 
@@ -483,21 +733,30 @@ def pair_bridge(host: str, output_dir: str = "certs") -> dict[str, str]:
 
 def main(argv: list[str]) -> None:
     """CLI entry point for running the pairing utility."""
+    bridge_ip: str | None = None
     if _PAIR_IP.value:
         bridge_ip = _PAIR_IP.value
     elif len(argv) > 1 and argv[1] != "pair":
         bridge_ip = argv[1]
     elif len(argv) > 2 and argv[1] == "pair":
         bridge_ip = argv[2]
+    elif len(argv) == 2 and argv[1] == "pair":
+        logging.info("Auto-discovering Lutron Smart Bridge via mDNS...")
+        bridge_ip = discover_bridge_host()
+        if not bridge_ip:
+            logging.error("No Lutron Smart Bridge discovered on the network. Pass IP explicitly.")
+            return
     else:
-        logging.error("Usage: python lutron.py --pair_ip=<BRIDGE_IP> (or 'python lutron.py pair <BRIDGE_IP>')")
+        logging.error(
+            "Usage: python lutron.py pair [BRIDGE_IP] (or python lutron.py --pair_ip=<BRIDGE_IP>)"
+        )
         return
 
     out_dir = _CERTS_DIR.value
     try:
         pair_bridge(bridge_ip, out_dir)
-        logging.info("Add these lines to config.py:")
-        logging.info("LUTRON_BRIDGE_IP = '%s'", bridge_ip)
+        logging.info("Add these lines to config.py (LUTRON_BRIDGE_IP is optional with mDNS):")
+        logging.info("LUTRON_BRIDGE_IP = ''  # auto-discover via mDNS (found at %s)", bridge_ip)
         logging.info("LUTRON_KEY_PATH = '%s/caseta.key'", out_dir)
         logging.info("LUTRON_CERT_PATH = '%s/caseta.crt'", out_dir)
         logging.info("LUTRON_CA_PATH = '%s/caseta-bridge.crt'", out_dir)

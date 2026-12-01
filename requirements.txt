@@ -7,3 +7,4 @@ gTTS>=2.5
 PyChromecast>=14.0
 pylutron-caseta>=0.30.0
 yfinance>=0.2.30
+zeroconf>=0.128.1

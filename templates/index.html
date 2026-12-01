@@ -663,7 +663,7 @@
 
       function renderLighting(data) {
         if (!data.configured) {
-          lightingStatusMsgEl.textContent = "Lutron Caséta is not configured. Add LUTRON_BRIDGE_IP and certificates in config.py.";
+          lightingStatusMsgEl.textContent = "Lutron Caséta is not configured. Pair your Smart Bridge to generate certificates in certs/.";
           lightingStatusMsgEl.style.display = "block";
           document.getElementById("lighting-content").style.display = "none";
           return;

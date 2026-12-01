@@ -4,8 +4,10 @@
 GEMINI_API_KEY = ""
 
 # Lutron Caséta
-# Run 'python lutron.py pair <BRIDGE_IP>' to generate certificates in certs/
-LUTRON_BRIDGE_IP = ""  # e.g. "192.168.2.50"
+# Run 'python lutron.py pair' (or 'python lutron.py pair <BRIDGE_IP>') to generate certificates in certs/.
+# Leave LUTRON_BRIDGE_IP empty to auto-discover via mDNS (_lutron._tcp.local.),
+# or set a hostname ("lutron-<serial>.local") or IP ("192.168.2.50").
+LUTRON_BRIDGE_IP = ""
 LUTRON_KEY_PATH = "certs/caseta.key"
 LUTRON_CERT_PATH = "certs/caseta.crt"
 LUTRON_CA_PATH = "certs/caseta-bridge.crt"
