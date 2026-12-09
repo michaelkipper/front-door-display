@@ -1,5 +1,5 @@
 """
-Image generation using Gemini 2.5 Flash.
+Image generation using Gemini 3.1 Flash Lite.
 
 Generates context-aware background images based on weather, holiday,
 time of day, and season. Supports both synchronous (standard) and batch
@@ -28,8 +28,8 @@ HISTORY_DIR = os.path.join(IMAGES_DIR, "history")
 # Ordered model candidates for image generation.
 # The first available model in this list will be used.
 MODEL_CANDIDATES = [
+    "gemini-3.1-flash-lite-image",
     "gemini-2.5-flash-image",
-    "gemini-2.5-flash-image-preview",
 ]
 
 # How often to poll for batch job completion.
@@ -37,7 +37,7 @@ BATCH_POLL_INTERVAL_SECONDS = 30
 
 # Image output settings for the Raspberry Pi Touch Display 2 in landscape mode (1280x720).
 IMAGE_ASPECT_RATIO = "16:9"
-IMAGE_SIZE = "2K"
+IMAGE_SIZE = "1K"
 
 # WMO weather code descriptions for prompt building
 WMO_DESCRIPTIONS = {

@@ -11,7 +11,7 @@ A full-screen kiosk-style webapp for a Raspberry Pi 5 with a Raspberry Touch Dis
   - **Candle lighting & Havdalah times** in the top-right corner.
   - **Holiday and Shabbat status** — when it's Shabbat or Yom Tov, the background switches to a generated image with a dark overlay and displays the parashat hashavua or holiday name.
   - Automatically transitions between candle lighting and Havdalah display as the day progresses.
-- **Dynamic backgrounds** — Context-aware images generated hourly (6am–midnight) via Gemini 2.5 Flash. The prompt incorporates current weather, holiday context, time of day, and season.
+- **Dynamic backgrounds** — Context-aware images generated hourly (6am–midnight) via Gemini 3.1 Flash Lite. The prompt incorporates current weather, holiday context, time of day, and season.
 
 ## Architecture
 
@@ -83,7 +83,7 @@ Tapping the lightbulb icon on the display opens the lighting drawer to toggle li
 
 ## Image generation
 
-Background images are generated hourly (6am–midnight) using **Gemini 2.5 Flash** (`$0.0195/image`, ~`$10.53/month`). The prompt combines:
+Background images are generated hourly (6am–midnight) using **Gemini 3.1 Flash Lite** (`$0.0168/image` via Batch API, ~`$9.07/month`). The prompt combines:
 
 - **Weather**: temperature, conditions (rain → moody, sun → bright, snow → cozy)
 - **Holiday**: Pesach → seder plate, Chanukah → menorah, Shabbat → challah & candles
