@@ -11,6 +11,7 @@ Images are saved to the images/ directory.
 from __future__ import annotations
 
 import datetime
+import re
 import typing
 
 from absl import logging
@@ -100,7 +101,69 @@ def _get_time_of_day(hour: int) -> str:
         return "evening with cool blue tones and warm interior lighting"
 
 
-def _get_holiday_context(holiday_name: str | None, events: list[dict[str, typing.Any]]) -> str | None:
+def _get_chanukah_candle_count(
+    events: list[dict[str, typing.Any]],
+    now: datetime.datetime | None,
+) -> int | None:
+    """Extract the number of Chanukah candles (0-8) from Hebcal events.
+
+    Hebcal titles look like 'Chanukah: 6 Candles' with the evening lighting
+    timestamp (e.g. 2026-12-09T17:06:00-05:00), and 'Chanukah: 8th Day' on the
+    final daytime. Before evening lighting time, returns the previous night's
+    count (0 on the daytime before the 1st night).
+    """
+    naive_now = now.replace(tzinfo=None) if (now and now.tzinfo) else now
+
+    for event in events:
+        title = event.get("title", "")
+        match = re.search(r"(?:chanukah|hanukkah):\s*(\d+)\s*candles?", title, re.IGNORECASE)
+        if match:
+            candles = int(match.group(1))
+            parsed_date = event.get("parsed_date")
+            if naive_now is not None and isinstance(parsed_date, datetime.datetime):
+                event_time = parsed_date.replace(tzinfo=None) if parsed_date.tzinfo else parsed_date
+                if event_time.hour > 0 and naive_now < event_time:
+                    return max(0, candles - 1)
+            return candles
+
+        if re.search(r"(?:chanukah|hanukkah):\s*8th\s+day", title, re.IGNORECASE):
+            return 8
+
+    return None
+
+
+def _format_chanukah_imagery(candles: int | None) -> str:
+    """Format a Chanukah menorah prompt snippet with an explicit candle count."""
+    if candles is None:
+        return "a 9-branch hanukkiah menorah with glowing candles, dreidels and golden gelt"
+    if candles == 0:
+        return (
+            "an unlit 9-branch hanukkiah menorah ready for the first night of Chanukah, "
+            "dreidels and golden gelt"
+        )
+
+    total_flames = candles + 1
+    unlit = 8 - candles
+    if unlit == 0:
+        return (
+            f"a 9-branch hanukkiah menorah with the taller center shamash and all 8 "
+            f"Chanukah candles lit ({total_flames} glowing flames total), dreidels and golden gelt"
+        )
+
+    candle_word = "candle" if candles == 1 else "candles"
+    holder_word = "empty holder" if unlit == 1 else "empty holders"
+    return (
+        f"a 9-branch hanukkiah menorah with the taller center shamash and exactly "
+        f"{candles} lit Chanukah {candle_word} ({total_flames} glowing flames total) "
+        f"and {unlit} {holder_word}, dreidels and golden gelt"
+    )
+
+
+def _get_holiday_context(
+    holiday_name: str | None,
+    events: list[dict[str, typing.Any]],
+    now: datetime.datetime | None = None,
+) -> str | None:
     """Get holiday-specific imagery description from event titles."""
     if not events:
         return None
@@ -118,7 +181,8 @@ def _get_holiday_context(holiday_name: str | None, events: list[dict[str, typing
     if "yom kippur" in all_text:
         return "white prayer shawls and lit memorial candles, serene and solemn atmosphere"
     if "chanukah" in all_text or "hanukkah" in all_text:
-        return "a menorah with glowing candles, dreidels and golden gelt"
+        candles = _get_chanukah_candle_count(events, now)
+        return _format_chanukah_imagery(candles)
     if "purim" in all_text:
         return "hamantaschen pastries, a colorful Purim mask, and a megillah scroll, joyful festive atmosphere"
     if "simchat torah" in all_text:
@@ -163,7 +227,7 @@ def build_image_prompt(weather: dict[str, typing.Any] | None, calendar_state: di
     is_shabbat = calendar_state.get("is_shabbat", False)
     is_yom_tov = calendar_state.get("is_yom_tov", False)
 
-    holiday_imagery = _get_holiday_context(holiday_name, events)
+    holiday_imagery = _get_holiday_context(holiday_name, events, now)
 
     if holiday_imagery:
         parts.append(f"Featuring {holiday_imagery}")

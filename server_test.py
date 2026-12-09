@@ -454,7 +454,7 @@ class TestPromptBuilder:
         assert "watercolor" in prompt.lower()
 
     def test_chanukah_prompt(self):
-        """Chanukah events should produce menorah imagery."""
+        """Chanukah events should produce menorah imagery with exact candle count."""
         from image_gen import build_image_prompt
         weather = {"temp": -2, "code": 71, "high": 0, "low": -5}
         events = [{"title": "Chanukah: 3 Candles"}]
@@ -462,6 +462,42 @@ class TestPromptBuilder:
         now = datetime(2025, 12, 16, 18, 0, 0)
         prompt = build_image_prompt(weather, cal_state, now)
         assert "menorah" in prompt.lower()
+        assert "exactly 3 lit chanukah candles" in prompt.lower()
+        assert "4 glowing flames total" in prompt.lower()
+        assert "5 empty holders" in prompt.lower()
+
+    def test_chanukah_prompt_respects_evening_lighting_time(self):
+        """Before evening candle lighting, prompt should use previous night's count."""
+        from image_gen import build_image_prompt
+        weather = {"temp": -2, "code": 0, "high": 0, "low": -5}
+        lighting_time = datetime(2026, 12, 9, 17, 6, 0)
+        events = [{"title": "Chanukah: 6 Candles", "parsed_date": lighting_time}]
+        cal_state = {"holiday_name": "Chanukah: 6 Candles", "is_shabbat": False, "is_yom_tov": False, "events": events}
+
+        daytime_prompt = build_image_prompt(weather, cal_state, datetime(2026, 12, 9, 12, 0, 0))
+        evening_prompt = build_image_prompt(weather, cal_state, datetime(2026, 12, 9, 18, 0, 0))
+
+        assert "exactly 5 lit chanukah candles" in daytime_prompt.lower()
+        assert "exactly 6 lit chanukah candles" in evening_prompt.lower()
+
+    def test_chanukah_prompt_first_day_before_lighting(self):
+        """Daytime before the 1st night should describe an unlit menorah."""
+        from image_gen import build_image_prompt
+        weather = {"temp": 0, "code": 0, "high": 2, "low": -3}
+        events = [{"title": "Chanukah: 1 Candle", "parsed_date": datetime(2026, 12, 4, 16, 22, 0)}]
+        cal_state = {"holiday_name": "Chanukah: 1 Candle", "is_shabbat": False, "is_yom_tov": False, "events": events}
+        prompt = build_image_prompt(weather, cal_state, datetime(2026, 12, 4, 12, 0, 0))
+        assert "unlit 9-branch hanukkiah menorah" in prompt.lower()
+
+    def test_chanukah_prompt_eighth_day(self):
+        """Chanukah: 8th Day should describe all 8 candles lit."""
+        from image_gen import build_image_prompt
+        weather = {"temp": -1, "code": 0, "high": 1, "low": -4}
+        events = [{"title": "Chanukah: 8th Day", "parsed_date": datetime(2026, 12, 12, 0, 0, 1)}]
+        cal_state = {"holiday_name": "Chanukah: 8th Day", "is_shabbat": False, "is_yom_tov": False, "events": events}
+        prompt = build_image_prompt(weather, cal_state, datetime(2026, 12, 12, 12, 0, 0))
+        assert "all 8 chanukah candles lit" in prompt.lower()
+        assert "9 glowing flames total" in prompt.lower()
 
 
 # ---------------------------------------------------------------------------
