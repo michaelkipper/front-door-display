@@ -79,7 +79,8 @@ _weather_cache = {"data": None, "timestamp": 0}
 WEATHER_CACHE_SECONDS = 15 * 60  # 15 minutes
 
 # Calendar cache (keyed by date string YYYY-MM-DD)
-_calendar_cache = collections.defaultdict()
+_calendar_cache: dict[str, list[dict[str, typing.Any]]] = collections.defaultdict()
+_calendar_cache_lock = threading.Lock()
 _last_prefetch_date_key = None
 
 # Image generation timestamp
@@ -252,14 +253,25 @@ def fetch_weather() -> dict[str, typing.Any] | None:
 # Calendar
 # ---------------------------------------------------------------------------
 
+def _get_fallback_cached_events(date_key: str) -> list[dict[str, typing.Any]]:
+    """Return cached events for date_key, or the most recent 30-day cache entry."""
+    if date_key in _calendar_cache:
+        return list(_calendar_cache[date_key])
+    if _calendar_cache:
+        latest_key = max(_calendar_cache.keys())
+        return list(_calendar_cache[latest_key])
+    return []
+
+
 def _fetch_calendar_events(now: datetime.datetime) -> list[dict[str, typing.Any]]:
     """Fetch calendar events from Hebcal API, cached per effective date."""
     global _last_calendar_error_log
 
     date_key = now.strftime("%Y-%m-%d")
-    cached_events = _calendar_cache.get(date_key)
-    if cached_events is not None:
-        return cached_events
+    with _calendar_cache_lock:
+        cached_events = _calendar_cache.get(date_key)
+        if cached_events is not None:
+            return list(cached_events)
 
     start = now.strftime("%Y-%m-%d")
     end = (now + datetime.timedelta(days=30)).strftime("%Y-%m-%d")
@@ -291,21 +303,24 @@ def _fetch_calendar_events(now: datetime.datetime) -> list[dict[str, typing.Any]
                 "is_omer": item.get("category") == "omer",
                 "omer_day": item.get("omer"),
             })
-        _calendar_cache[date_key] = events
+        with _calendar_cache_lock:
+            _calendar_cache[date_key] = events
 
-        # Keep cache bounded to a few recent day-keys.
-        if len(_calendar_cache) > 4:
-            for old_key in sorted(_calendar_cache.keys())[:-4]:
-                del _calendar_cache[old_key]
+            # Keep cache bounded to a few recent day-keys.
+            if len(_calendar_cache) > 4:
+                for old_key in sorted(_calendar_cache.keys())[:-4]:
+                    del _calendar_cache[old_key]
 
         logging.info("Fetched %d calendar events from Hebcal for %s", len(events), date_key)
         return events
     except requests.RequestException as exc:
+        with _calendar_cache_lock:
+            fallback = _get_fallback_cached_events(date_key)
         _last_calendar_error_log = _log_throttled(
             _last_calendar_error_log,
-            f"Calendar fetch failed; using cached events: {exc}",
+            f"Calendar fetch failed for {date_key}; using {len(fallback)} cached events: {exc}",
         )
-        return _calendar_cache.get(date_key, [])
+        return fallback
 
 
 def _prefetch_tomorrow_events_if_needed(now: datetime.datetime) -> None:

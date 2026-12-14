@@ -150,6 +150,23 @@ class TestCalendarEvents:
 
         assert mocked_get.call_count == 2
 
+    def test_falls_back_to_previous_day_cache_when_hebcal_fails(self):
+        """If today's Hebcal fetch fails, fall back to yesterday's 30-day cache."""
+        import requests
+        import server
+
+        thursday = datetime(2026, 4, 9, 12, 0, 0)
+        friday = datetime(2026, 4, 10, 19, 32, 0)
+
+        with patch("server.requests.get", return_value=_mock_hebcal(REGULAR_SHABBAT_API_RESPONSE)):
+            server._get_events_for_date(thursday, thursday)
+
+        with patch("server.requests.get", side_effect=requests.RequestException("network down")), \
+             patch("server.time.sleep"):
+            events = server._get_events_for_date(friday, friday)
+
+        assert any(e["is_candle_lighting"] for e in events)
+
     def test_prefetches_tomorrow_once_near_midnight(self):
         """Near midnight, tomorrow should be prefetched once and then reused."""
         import server

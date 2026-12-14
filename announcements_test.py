@@ -18,16 +18,22 @@ import announcements
 
 @pytest.fixture(autouse=True)
 def reset_announced() -> Generator[None, None, None]:
-    """Clear the announced-events set and discovery cache before each test."""
+    """Clear announcement tracking sets and discovery cache before each test."""
     announcements._announced_events.clear()
+    announcements._flashed_events.clear()
+    announcements._seen_upcoming_events.clear()
+    announcements._missed_events.clear()
     announcements._discovery_cache["devices"] = None
     announcements._discovery_cache["cast_infos"] = {}
-    announcements._discovery_cache["timestamp"] = 0
+    announcements._discovery_cache["timestamp"] = 0.0
     yield
     announcements._announced_events.clear()
+    announcements._flashed_events.clear()
+    announcements._seen_upcoming_events.clear()
+    announcements._missed_events.clear()
     announcements._discovery_cache["devices"] = None
     announcements._discovery_cache["cast_infos"] = {}
-    announcements._discovery_cache["timestamp"] = 0
+    announcements._discovery_cache["timestamp"] = 0.0
 
 
 def _make_event(category: str, date_str: str, parsed_date: datetime) -> dict[str, Any]:
@@ -113,6 +119,17 @@ class TestGenerateTts:
             MockGTTS.assert_called_once_with(text="Hello world", lang="en")
             mock_tts.save.assert_called_once_with(announcements.ANNOUNCEMENT_FILE)
 
+    def test_retries_on_transient_failure(self):
+        with patch("announcements.gtts.gTTS") as MockGTTS, \
+             patch("announcements.time.sleep") as mock_sleep:
+            mock_tts = MagicMock()
+            mock_tts.save.side_effect = [OSError("transient"), None]
+            MockGTTS.return_value = mock_tts
+            result = announcements._generate_tts("Hello world")
+        assert result == announcements.ANNOUNCEMENT_FILE
+        assert mock_tts.save.call_count == 2
+        mock_sleep.assert_called_once()
+
 
 # ---------------------------------------------------------------------------
 # _is_tcp_reachable
@@ -149,11 +166,19 @@ class TestPlayOnDevice:
     def test_plays_media_and_blocks(self):
         cast = _mock_cast()
         announcements._play_on_device(cast, "http://host:8080/static/announcement.mp3")
-        cast.wait.assert_called_once()
+        cast.wait.assert_called_once_with(timeout=announcements.CAST_WAIT_TIMEOUT_SECONDS)
         cast.media_controller.play_media.assert_called_once_with(
             "http://host:8080/static/announcement.mp3", "audio/mp3"
         )
-        cast.media_controller.block_until_active.assert_called_once()
+        cast.media_controller.block_until_active.assert_called_once_with(
+            timeout=announcements.MEDIA_ACTIVE_TIMEOUT_SECONDS
+        )
+
+    def test_raises_timeout_when_cast_status_never_ready(self):
+        cast = _mock_cast()
+        cast.status = None
+        with pytest.raises(TimeoutError):
+            announcements._play_on_device(cast, "http://host:8080/static/announcement.mp3")
 
 
 # ---------------------------------------------------------------------------
@@ -167,23 +192,49 @@ class TestCastToSpeakers:
         fake_cast_info.host = "192.168.2.24"
         fake_cast_info.port = 8009
         with patch("announcements._resolve_speaker_cast_info", return_value=fake_cast_info), \
-             patch("announcements._connect_by_cast_info", return_value=cast):
+             patch("announcements._connect_by_cast_info", return_value=cast), \
+             patch("announcements._wait_for_media_to_finish") as mock_wait:
             result = announcements._cast_to_speakers("http://host:8080/audio.mp3")
         assert result is True
         cast.wait.assert_called_once()
         cast.media_controller.play_media.assert_called_once()
+        mock_wait.assert_called_once_with(cast.media_controller)
         cast.disconnect.assert_called_once()
 
-    def test_connection_failure_returns_false(self):
+    def test_connection_failure_retries_with_fresh_discovery_and_returns_false(self):
         cast = _mock_cast()
         cast.wait.side_effect = RuntimeError("connection lost")
         fake_cast_info = MagicMock()
         fake_cast_info.host = "192.168.2.24"
-        with patch("announcements._resolve_speaker_cast_info", return_value=fake_cast_info), \
+        fake_cast_info.port = 8009
+        with patch("announcements._resolve_speaker_cast_info", return_value=fake_cast_info) as mock_resolve, \
              patch("announcements._connect_by_cast_info", return_value=cast):
             result = announcements._cast_to_speakers("http://host:8080/audio.mp3")
         assert result is False
-        cast.disconnect.assert_called_once()
+        assert mock_resolve.call_args_list == [
+            call(force_refresh=False),
+            call(force_refresh=True),
+        ]
+        assert cast.disconnect.call_count == 2
+
+    def test_retries_with_fresh_discovery_and_succeeds(self):
+        cast_ok = _mock_cast()
+        stale_info = MagicMock()
+        stale_info.host = "192.168.2.24"
+        stale_info.port = 8009
+        fresh_info = MagicMock()
+        fresh_info.host = "192.168.2.25"
+        fresh_info.port = 8009
+        with patch("announcements._resolve_speaker_cast_info", side_effect=[stale_info, fresh_info]) as mock_resolve, \
+             patch("announcements._connect_by_cast_info", side_effect=[OSError("stale IP"), cast_ok]), \
+             patch("announcements._wait_for_media_to_finish"):
+            result = announcements._cast_to_speakers("http://host:8080/audio.mp3")
+        assert result is True
+        assert mock_resolve.call_args_list == [
+            call(force_refresh=False),
+            call(force_refresh=True),
+        ]
+        cast_ok.disconnect.assert_called_once()
 
     def test_returns_false_when_speaker_not_found(self):
         with patch("announcements._resolve_speaker_cast_info", return_value=None):
@@ -193,6 +244,7 @@ class TestCastToSpeakers:
     def test_connect_failure_returns_false(self):
         fake_cast_info = MagicMock()
         fake_cast_info.host = "192.168.2.24"
+        fake_cast_info.port = 8009
         with patch("announcements._resolve_speaker_cast_info", return_value=fake_cast_info), \
              patch("announcements._connect_by_cast_info", side_effect=OSError("unreachable")):
             result = announcements._cast_to_speakers("http://host:8080/audio.mp3")
@@ -232,13 +284,16 @@ class TestCastToHost:
 
 class TestBroadcast:
     def test_generates_tts_and_casts(self):
-        with patch("announcements._generate_tts") as mock_tts, \
+        with patch("announcements._generate_tts", return_value=announcements.ANNOUNCEMENT_FILE) as mock_tts, \
              patch("announcements._get_local_ip", return_value="192.168.2.10"), \
+             patch("announcements.time.time", return_value=1700000000), \
              patch("announcements._cast_to_speakers", return_value=True) as mock_cast:
             result = announcements._broadcast("Hello", 8080)
         assert result is True
         mock_tts.assert_called_once_with("Hello")
-        mock_cast.assert_called_once_with("http://192.168.2.10:8080/static/announcement.mp3")
+        mock_cast.assert_called_once_with(
+            "http://192.168.2.10:8080/static/announcement.mp3?t=1700000000"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -247,7 +302,7 @@ class TestBroadcast:
 
 class TestSendTest:
     def test_default_uses_speakers(self):
-        with patch("announcements._generate_tts"), \
+        with patch("announcements._generate_tts", return_value=announcements.ANNOUNCEMENT_FILE), \
              patch("announcements._get_local_ip", return_value="192.168.2.10"), \
              patch("announcements._cast_to_speakers", return_value=True) as mock_cast:
             result = announcements.send_test(8080)
@@ -255,17 +310,19 @@ class TestSendTest:
         mock_cast.assert_called_once()
 
     def test_host_override(self):
-        with patch("announcements._generate_tts"), \
+        with patch("announcements._generate_tts", return_value=announcements.ANNOUNCEMENT_FILE), \
              patch("announcements._get_local_ip", return_value="192.168.2.10"), \
+             patch("announcements.time.time", return_value=1700000000), \
              patch("announcements._cast_to_host", return_value=True) as mock_host:
             result = announcements.send_test(8080, host="192.168.2.24")
         assert result is True
         mock_host.assert_called_once_with(
-            "192.168.2.24", "http://192.168.2.10:8080/static/announcement.mp3"
+            "192.168.2.24",
+            "http://192.168.2.10:8080/static/announcement.mp3?t=1700000000",
         )
 
     def test_custom_text(self):
-        with patch("announcements._generate_tts") as mock_tts, \
+        with patch("announcements._generate_tts", return_value=announcements.ANNOUNCEMENT_FILE) as mock_tts, \
              patch("announcements._get_local_ip", return_value="10.0.0.1"), \
              patch("announcements._cast_to_speakers", return_value=True):
             announcements.send_test(8080, text="Custom message")
@@ -280,12 +337,15 @@ class TestDinnerBell:
     def test_send_dinner_bell_builds_audio_url_and_broadcasts_all(self):
         with patch("announcements._generate_tts") as mock_tts, \
              patch("announcements._get_local_ip", return_value="192.168.2.10"), \
+             patch("announcements.time.time", return_value=1700000000), \
              patch("announcements._cast_to_all_speakers", return_value=(2, 3)) as mock_cast:
             mock_tts.return_value = announcements.ANNOUNCEMENT_FILE
             result = announcements.send_dinner_bell(8080)
         assert result == (2, 3)
         mock_tts.assert_called_once_with(announcements.DINNER_BELL_TEXT)
-        mock_cast.assert_called_once_with("http://192.168.2.10:8080/static/announcement.mp3")
+        mock_cast.assert_called_once_with(
+            "http://192.168.2.10:8080/static/announcement.mp3?t=1700000000"
+        )
 
     def test_send_dinner_bell_custom_text(self):
         with patch("announcements._generate_tts") as mock_tts, \
@@ -491,6 +551,25 @@ class TestCheckAndAnnounce:
         self._run(now, [])
         assert len(announcements._announced_events) == 0
 
+    def test_flashes_lights_only_once_when_broadcast_retries(self):
+        candle_time = datetime(2026, 4, 10, 19, 37)
+        now = datetime(2026, 4, 10, 19, 33)
+        event = _make_event("candles", "2026-04-10T19:37:00-04:00", candle_time)
+        with patch("lutron.flash_lights_for_shabbat_reminder") as mock_flash:
+            self._run(now, [event], broadcast_return=False)
+            self._run(now, [event], broadcast_return=False)
+        mock_flash.assert_called_once()
+
+    def test_records_missed_event_when_window_expires(self):
+        candle_time = datetime(2026, 4, 10, 19, 37)
+        event = _make_event("candles", "2026-04-10T19:37:00-04:00", candle_time)
+        # First seen before window
+        self._run(datetime(2026, 4, 10, 19, 0), [event])
+        assert "2026-04-10T19:37:00-04:00" in announcements._seen_upcoming_events
+        # Window passes without a successful broadcast
+        self._run(datetime(2026, 4, 10, 19, 38), [event])
+        assert "2026-04-10T19:37:00-04:00" in announcements._missed_events
+
 
 # ---------------------------------------------------------------------------
 # discover_devices
@@ -511,13 +590,14 @@ class TestDiscoverDevices:
         svc.cast_type = cast_type
         return svc
 
-    def test_returns_device_list(self):
+    def test_returns_device_list_and_closes_zeroconf(self):
         svc = self._mock_service()
         mock_browser = self._mock_browser({"fake-uuid": svc})
+        mock_zc = MagicMock()
 
         with patch("announcements.pychromecast.CastBrowser", return_value=mock_browser), \
              patch("announcements.pychromecast.SimpleCastListener"), \
-             patch("announcements.pychromecast.zeroconf.Zeroconf"), \
+             patch("announcements.pychromecast.zeroconf.Zeroconf", return_value=mock_zc), \
              patch("announcements.time.sleep"):
             devices = announcements.discover_devices(timeout=1)
 
@@ -527,17 +607,21 @@ class TestDiscoverDevices:
         assert devices[0]["model"] == "Google Nest Hub Max"
         mock_browser.start_discovery.assert_called_once()
         mock_browser.stop_discovery.assert_called_once()
+        mock_zc.close.assert_called_once()
 
-    def test_empty_network(self):
+    def test_empty_network_is_not_cached(self):
         mock_browser = self._mock_browser({})
 
-        with patch("announcements.pychromecast.CastBrowser", return_value=mock_browser), \
+        with patch("announcements.pychromecast.CastBrowser", return_value=mock_browser) as mock_cls, \
              patch("announcements.pychromecast.SimpleCastListener"), \
              patch("announcements.pychromecast.zeroconf.Zeroconf"), \
              patch("announcements.time.sleep"):
-            devices = announcements.discover_devices(timeout=1)
+            first = announcements.discover_devices(timeout=1)
+            second = announcements.discover_devices(timeout=1)
 
-        assert devices == []
+        assert first == []
+        assert second == []
+        assert mock_cls.call_count == 2
 
     def test_cache_reused_within_ttl(self):
         svc = self._mock_service()
@@ -597,3 +681,28 @@ class TestResolveSpeakerCastInfo:
         with patch("announcements.discover_devices", return_value=[]):
             result = announcements._resolve_speaker_cast_info()
         assert result is None
+
+    def test_forces_fresh_scan_when_missing_from_warm_cache(self):
+        fake_cast_info = MagicMock()
+        fake_cast_info.host = "192.168.2.24"
+        fake_cast_info.port = 8009
+        fake_cast_info.friendly_name = "Kitchen display"
+
+        announcements._discovery_cache["devices"] = [{"name": "Other"}]
+        announcements._discovery_cache["cast_infos"] = {"Other": MagicMock()}
+        announcements._discovery_cache["timestamp"] = 10**12  # warm cache
+
+        def fake_discover(force_refresh: bool = False):
+            if force_refresh:
+                announcements._discovery_cache["devices"] = [{"name": "Kitchen display"}]
+                announcements._discovery_cache["cast_infos"] = {"Kitchen display": fake_cast_info}
+            return announcements._discovery_cache["devices"]
+
+        with patch("announcements.discover_devices", side_effect=fake_discover) as mock_disc:
+            result = announcements._resolve_speaker_cast_info()
+
+        assert result is fake_cast_info
+        assert mock_disc.call_args_list == [
+            call(force_refresh=False),
+            call(force_refresh=True),
+        ]
